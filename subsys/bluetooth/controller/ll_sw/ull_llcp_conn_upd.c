@@ -144,6 +144,9 @@ enum {
 
 	/* CONN_PARAM_REQ Ancjor Point Move reply */
 	RP_CU_EVT_CONN_PARAM_REQ_USER_REPLY,
+
+	/* Reject of CONN_PARAM_RSP received */
+	RP_CU_EVT_REJECT,
 };
 
 /*
@@ -1325,6 +1328,16 @@ static void rp_cu_st_wait_rx_conn_update_ind(struct ll_conn *conn, struct proc_c
 			/* Unknown role */
 			LL_ASSERT_DBG(0);
 		}
+		break;
+#if defined(CONFIG_BT_CTLR_CONN_PARAM_REQ)
+	case RP_CU_EVT_REJECT:
+		/* The central rejected our LL_CONNECTION_PARAM_RSP, which completes the
+		 * procedure (Core Spec Vol 6, Part B, Section 5.1.7.2); no connection
+		 * update takes place, so there is nothing to notify.
+		 */
+		rp_cu_complete(conn, ctx);
+		break;
+#endif /* CONFIG_BT_CTLR_CONN_PARAM_REQ */
 	default:
 		/* Ignore other evts */
 		break;
@@ -1410,6 +1423,17 @@ void llcp_rp_cu_rx(struct ll_conn *conn, struct proc_ctx *ctx, struct node_rx_pd
 	case PDU_DATA_LLCTRL_TYPE_CONN_UPDATE_IND:
 		rp_cu_execute_fsm(conn, ctx, RP_CU_EVT_CONN_UPDATE_IND, pdu);
 		break;
+#if defined(CONFIG_BT_CTLR_CONN_PARAM_REQ)
+	case PDU_DATA_LLCTRL_TYPE_REJECT_EXT_IND:
+		/* Only valid as the central's answer to our LL_CONNECTION_PARAM_RSP */
+		if (ctx->state == RP_CU_STATE_WAIT_RX_CONN_UPDATE_IND &&
+		    pdu->llctrl.reject_ext_ind.reject_opcode ==
+			    PDU_DATA_LLCTRL_TYPE_CONN_PARAM_RSP) {
+			rp_cu_execute_fsm(conn, ctx, RP_CU_EVT_REJECT, pdu);
+			break;
+		}
+		__fallthrough;
+#endif /* CONFIG_BT_CTLR_CONN_PARAM_REQ */
 	default:
 		/* Invalid behaviour */
 		/* Invalid PDU received so terminate connection */

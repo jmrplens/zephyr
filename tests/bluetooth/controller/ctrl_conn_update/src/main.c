@@ -3819,8 +3819,9 @@ ZTEST(periph_rem, test_conn_update_periph_rem_invalid_ind)
 	struct pdu_data_llctrl_reject_ind reject_ind = {
 		.error_code = BT_HCI_ERR_LL_PROC_COLLISION
 	};
+	/* Rejects an opcode the peripheral did not send */
 	struct pdu_data_llctrl_reject_ext_ind reject_ext_ind = {
-		.reject_opcode = PDU_DATA_LLCTRL_TYPE_CONN_PARAM_RSP,
+		.reject_opcode = PDU_DATA_LLCTRL_TYPE_CONN_PARAM_REQ,
 		.error_code = BT_HCI_ERR_LL_PROC_COLLISION
 	};
 	struct pdu_data_llctrl_unknown_rsp unknown_rsp = {
@@ -4014,6 +4015,118 @@ ZTEST(periph_rem, test_conn_update_periph_rem_invalid_ind)
 
 	zassert_equal(llcp_ctx_buffers_free(), test_ctx_buffers_cnt(),
 		      "Free CTX buffers %d", llcp_ctx_buffers_free());
+}
+
+/*
+ * Central-initiated Connection Parameters Request procedure.
+ * Central requests change in LE connection parameters, peripheral’s Host accepts,
+ * central rejects the peripheral's response. The procedure completes without a
+ * connection update, and clears the CPR-active mark so that a central's request on
+ * another connection reaches the Host instead of being rejected.
+ *
+ * +-----+                    +-------+                    +-----+
+ * | UT  |                    | LL_P  |                    | LT  |
+ * +-----+                    +-------+                    +-----+
+ *    |                           |                           |
+ *    |                           |   LL_CONNECTION_PARAM_REQ |
+ *    |                           |<--------------------------|
+ *    |                           |                           |
+ *    |      LE Remote Connection |                           |
+ *    |         Parameter Request |                           |
+ *    |<--------------------------|                           |
+ *    | LE Remote Connection      |                           |
+ *    | Parameter Request         |                           |
+ *    | Reply                     |                           |
+ *    |-------------------------->|                           |
+ *    |                           |                           |
+ *    |                           | LL_CONNECTION_PARAM_RSP   |
+ *    |                           |-------------------------->|
+ *    |                           |                           |
+ *    |                           |         LL_REJECT_EXT_IND |
+ *    |                           |<--------------------------|
+ *    |                           |                           |
+ * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ * ~~~~~~~~~~~ same procedure on a second connection ~~~~~~~~~~~~
+ * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ *    |                           |                           |
+ */
+ZTEST(periph_rem, test_conn_update_periph_rem_rsp_rejected)
+{
+	struct ll_conn conn_2nd;
+	struct ll_conn *conns[] = {&conn, &conn_2nd};
+	struct node_tx *tx;
+	struct node_rx_pdu *ntf;
+	struct pdu_data_llctrl_reject_ext_ind reject_ext_ind = {
+		.reject_opcode = PDU_DATA_LLCTRL_TYPE_CONN_PARAM_RSP,
+		.error_code = BT_HCI_ERR_UNACCEPT_CONN_PARAM};
+
+	/* Initialize extra connection */
+	test_setup_idx(&conn_2nd, 1);
+
+	ARRAY_FOR_EACH_PTR(conns, cp) {
+		struct ll_conn *c = *cp;
+
+		/* Role */
+		test_set_role(c, BT_HCI_ROLE_PERIPHERAL);
+
+		/* Connect */
+		ull_cp_state_set(c, ULL_CP_CONNECTED);
+
+		/* Prepare */
+		event_prepare(c);
+
+		/* Tx Queue should NOT have a LL Control PDU */
+		lt_rx_q_is_empty(c);
+
+		/* Rx */
+		lt_tx(LL_CONNECTION_PARAM_REQ, c, &conn_param_req);
+
+		/* Done */
+		event_done(c);
+
+		/* There should be one host notification; on the second connection
+		 * this requires the first procedure to have cleared the CPR-active mark
+		 */
+		ut_rx_pdu(LL_CONNECTION_PARAM_REQ, &ntf, &conn_param_req);
+		ut_rx_q_is_empty();
+
+		/* Release Ntf */
+		release_ntf(ntf);
+
+		ull_cp_conn_param_req_reply(c);
+
+		/* Prepare */
+		event_prepare(c);
+
+		/* Tx Queue should have one LL Control PDU */
+		lt_rx(LL_CONNECTION_PARAM_RSP, c, &tx, &conn_param_rsp);
+		lt_rx_q_is_empty(c);
+
+		/* Done */
+		event_done(c);
+
+		/* Release Tx */
+		ull_cp_release_tx(c, tx);
+
+		/* Prepare */
+		event_prepare(c);
+
+		/* Rx */
+		lt_tx(LL_REJECT_EXT_IND, c, &reject_ext_ind);
+
+		/* Done */
+		event_done(c);
+
+		/* The rejection completes the procedure, the connection stays up */
+		zassert_equal(c->llcp_terminate.reason_final, 0, "Terminate reason %d",
+			      c->llcp_terminate.reason_final);
+
+		/* There should be no host notifications */
+		ut_rx_q_is_empty();
+
+		zassert_equal(llcp_ctx_buffers_free(), test_ctx_buffers_cnt(),
+			      "Free CTX buffers %d", llcp_ctx_buffers_free());
+	}
 }
 
 /*
@@ -5112,6 +5225,72 @@ ZTEST(periph_rem_invalid, test_conn_update_periph_rem_unexpected_pdu_awaiting_in
 		      "Free CTX buffers %d", llcp_ctx_buffers_free());
 }
 
+/*
+ * Central-initiated Connection Update procedure.
+ * Peripheral accepts a Connection Update with a future instant. Before the
+ * instant is reached, an LL_REJECT_EXT_IND that rejects LL_CONNECTION_PARAM_RSP
+ * is received. The peripheral sent no such PDU, so the LL_REJECT_EXT_IND takes
+ * the invalid PDU path.
+ *
+ * +-----+                    +-------+                    +-----+
+ * | UT  |                    | LL_P  |                    | LT  |
+ * +-----+                    +-------+                    +-----+
+ *    |                           |                           |
+ *    |                           |  LL_CONNECTION_UPDATE_IND |
+ *    |                           |<--------------------------|
+ *    |                           |                           |
+ *    |                           |         LL_REJECT_EXT_IND |
+ *    |                           |<--------------------------|
+ *    |                           |                           |
+ *    ~~~~~~~~~~~~~~~~~~ TERMINATE CONNECTION ~~~~~~~~~~~~~~~~~
+ *    |                           |                           |
+ */
+ZTEST(periph_rem_invalid, test_conn_update_periph_rem_reject_ext_awaiting_instant)
+{
+	struct pdu_data_llctrl_reject_ext_ind reject_ext_ind = {
+		.reject_opcode = PDU_DATA_LLCTRL_TYPE_CONN_PARAM_RSP,
+		.error_code = BT_HCI_ERR_UNACCEPT_CONN_PARAM};
+
+	/* Role */
+	test_set_role(&conn, BT_HCI_ROLE_PERIPHERAL);
+
+	/* Connect */
+	ull_cp_state_set(&conn, ULL_CP_CONNECTED);
+
+	/* Prepare */
+	event_prepare(&conn);
+
+	/* Rx */
+	conn_update_ind.instant = event_counter(&conn) + 6U;
+	lt_tx(LL_CONNECTION_UPDATE_IND, &conn, &conn_update_ind);
+
+	/* Done */
+	event_done(&conn);
+
+	/* Prepare */
+	event_prepare(&conn);
+
+	/* Rx */
+	lt_tx(LL_REJECT_EXT_IND, &conn, &reject_ext_ind);
+
+	/* Done */
+	event_done(&conn);
+
+	/* Termination 'triggered' */
+	zassert_equal(conn.llcp_terminate.reason_final, BT_HCI_ERR_LMP_PDU_NOT_ALLOWED,
+		      "Terminate reason %d", conn.llcp_terminate.reason_final);
+
+	/* Clear termination flag for subsequent test cycle */
+	conn.llcp_terminate.reason_final = 0;
+
+	/* There should be no host notifications */
+	ut_rx_q_is_empty();
+
+	/* All contexts should have been released */
+	zassert_equal(llcp_ctx_buffers_free(), test_ctx_buffers_cnt(), "Free CTX buffers %d",
+		      llcp_ctx_buffers_free());
+}
+
 #if defined(CONFIG_BT_CTLR_CONN_PARAM_REQ)
 /*
  * Peripheral-initiated Connection Parameters Request procedure.
@@ -5282,6 +5461,120 @@ ZTEST(periph_rem_invalid, test_conn_update_periph_loc_unexpected_pdu_awaiting_in
 	/* All contexts should have been released */
 	zassert_equal(llcp_ctx_buffers_free(), test_ctx_buffers_cnt(),
 		      "Free CTX buffers %d", llcp_ctx_buffers_free());
+}
+
+/*
+ * Central-initiated Connection Parameters Request procedure.
+ * Central requests change in LE connection parameters, peripheral’s Host accepts,
+ * central answers the peripheral's response with a Connection Update with a
+ * future instant. Before the instant is reached, an LL_REJECT_EXT_IND that
+ * rejects LL_CONNECTION_PARAM_RSP is received. The response has already been
+ * answered, so the LL_REJECT_EXT_IND takes the invalid PDU path.
+ *
+ * +-----+                    +-------+                    +-----+
+ * | UT  |                    | LL_P  |                    | LT  |
+ * +-----+                    +-------+                    +-----+
+ *    |                           |                           |
+ *    |                           |   LL_CONNECTION_PARAM_REQ |
+ *    |                           |<--------------------------|
+ *    |                           |                           |
+ *    |      LE Remote Connection |                           |
+ *    |         Parameter Request |                           |
+ *    |<--------------------------|                           |
+ *    | LE Remote Connection      |                           |
+ *    | Parameter Request         |                           |
+ *    | Reply                     |                           |
+ *    |-------------------------->|                           |
+ *    |                           |                           |
+ *    |                           | LL_CONNECTION_PARAM_RSP   |
+ *    |                           |-------------------------->|
+ *    |                           |                           |
+ *    |                           |  LL_CONNECTION_UPDATE_IND |
+ *    |                           |<--------------------------|
+ *    |                           |                           |
+ *    |                           |         LL_REJECT_EXT_IND |
+ *    |                           |<--------------------------|
+ *    |                           |                           |
+ *    ~~~~~~~~~~~~~~~~~~ TERMINATE CONNECTION ~~~~~~~~~~~~~~~~~
+ *    |                           |                           |
+ */
+ZTEST(periph_rem_invalid, test_conn_param_req_periph_rem_reject_ext_awaiting_instant)
+{
+	struct node_tx *tx;
+	struct node_rx_pdu *ntf;
+	struct pdu_data_llctrl_reject_ext_ind reject_ext_ind = {
+		.reject_opcode = PDU_DATA_LLCTRL_TYPE_CONN_PARAM_RSP,
+		.error_code = BT_HCI_ERR_UNACCEPT_CONN_PARAM};
+
+	/* Role */
+	test_set_role(&conn, BT_HCI_ROLE_PERIPHERAL);
+
+	/* Connect */
+	ull_cp_state_set(&conn, ULL_CP_CONNECTED);
+
+	/* Prepare */
+	event_prepare(&conn);
+
+	/* Rx */
+	lt_tx(LL_CONNECTION_PARAM_REQ, &conn, &conn_param_req);
+
+	/* Done */
+	event_done(&conn);
+
+	/* There should be one host notification */
+	ut_rx_pdu(LL_CONNECTION_PARAM_REQ, &ntf, &conn_param_req);
+	ut_rx_q_is_empty();
+
+	/* Release Ntf */
+	release_ntf(ntf);
+
+	ull_cp_conn_param_req_reply(&conn);
+
+	/* Prepare */
+	event_prepare(&conn);
+
+	/* Tx Queue should have one LL Control PDU */
+	lt_rx(LL_CONNECTION_PARAM_RSP, &conn, &tx, &conn_param_rsp);
+	lt_rx_q_is_empty(&conn);
+
+	/* Done */
+	event_done(&conn);
+
+	/* Release Tx */
+	ull_cp_release_tx(&conn, tx);
+
+	/* Prepare */
+	event_prepare(&conn);
+
+	/* Rx */
+	conn_update_ind.instant = event_counter(&conn) + 6U;
+	lt_tx(LL_CONNECTION_UPDATE_IND, &conn, &conn_update_ind);
+
+	/* Done */
+	event_done(&conn);
+
+	/* Prepare */
+	event_prepare(&conn);
+
+	/* Rx */
+	lt_tx(LL_REJECT_EXT_IND, &conn, &reject_ext_ind);
+
+	/* Done */
+	event_done(&conn);
+
+	/* Termination 'triggered' */
+	zassert_equal(conn.llcp_terminate.reason_final, BT_HCI_ERR_LMP_PDU_NOT_ALLOWED,
+		      "Terminate reason %d", conn.llcp_terminate.reason_final);
+
+	/* Clear termination flag for subsequent test cycle */
+	conn.llcp_terminate.reason_final = 0;
+
+	/* There should be no host notifications */
+	ut_rx_q_is_empty();
+
+	/* All contexts should have been released */
+	zassert_equal(llcp_ctx_buffers_free(), test_ctx_buffers_cnt(), "Free CTX buffers %d",
+		      llcp_ctx_buffers_free());
 }
 #endif /* CONFIG_BT_CTLR_CONN_PARAM_REQ */
 
